@@ -5,7 +5,8 @@ import math
 from pathlib import Path
 import subprocess
 
-MAX_FRAMES = 1800
+MAX_DURATION = 300
+MAX_FRAMES = 18000
 
 
 def probe(path):
@@ -16,10 +17,19 @@ def probe(path):
 
 
 def scaled_dimensions(width,height,scale):
-    if type(scale) not in (int,float) or not math.isfinite(scale) or scale not in (1.5,2,4):
-        raise ValueError('scale must be 1.5, 2 or 4')
+    if type(scale) not in (int,float) or not math.isfinite(scale) or scale not in (1.5,2,3,4):
+        raise ValueError('scale must be 1.5, 2, 3 or 4')
     # yuv420p requires even dimensions. Keep fractional-scale rounding within1px.
     return max(2,2*round(width*scale/2)),max(2,2*round(height*scale/2))
+
+
+def output_geometry(width,height,scale):
+    ow,oh=scaled_dimensions(width,height,scale)
+    if max(ow,oh)>3840 or ow*oh>3840*2160:
+        raise ValueError('Output exceeds4K area or3840px per edge; choose a lower scale')
+    # Internal padding is model workspace, not the exported frame size.
+    # UHD2160px needs2176px internally and is cropped back after inference.
+    return ow,oh,((ow+127)//128)*128,((oh+127)//128)*128
 
 
 def metadata(path, scale):
@@ -43,30 +53,37 @@ def metadata(path, scale):
         fps = Fraction(v.get('avg_frame_rate', '0/1'))
     except (ValueError, ZeroDivisionError):
         raise ValueError('Invalid video frame rate')
-    if not math.isfinite(duration) or not 0 < duration <= 30.1 or not 1 <= fps <= 60:
-        raise ValueError('Input must be at most 30 seconds and 1-60 fps')
-    if min(width, height) < 64 or max(width, height) > 1920 or width * height > 1920 * 1080:
-        raise ValueError('Input dimensions must be 64-1920px, with area <= 1920x1080')
-    ow, oh = scaled_dimensions(width,height,scale)
-    if ow % 2 or oh % 2:
-        raise ValueError('Output dimensions must be even')
-    mw, mh = ((ow+127)//128)*128, ((oh+127)//128)*128
-    if max(mw, mh) > 2048 or mw*mh > 2048*2048:
-        raise ValueError('Initial version limits model output to 2048px per side; use 1.5x/2x or a smaller source')
-    # Inspect timestamps: reject VFR rather than silently changing its timing.
-    r = subprocess.run(['/usr/bin/ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe',
-        '-select_streams', 'v:0', '-read_intervals', '%+#2000', '-show_entries', 'frame=best_effort_timestamp_time',
-        '-of', 'json', str(path)], capture_output=True, text=True, timeout=45, check=True)
-    frames = json.loads(r.stdout).get('frames', [])
-    if not 2 <= len(frames) <= MAX_FRAMES:
-        raise ValueError('Input must contain 2-1800 video frames')
-    times = [float(f['best_effort_timestamp_time']) for f in frames]
+    if not math.isfinite(duration) or not 0 < duration <= MAX_DURATION+.1 or not 1 <= fps <= 60:
+        raise ValueError('Input must be at most 300 seconds and 1-60 fps')
+    if min(width, height) < 64 or max(width, height) > 3840 or width * height > 3840 * 2160:
+        raise ValueError('Input dimensions must be 64-3840px, with area <= 3840x2160')
+    ow,oh,mw,mh=output_geometry(width,height,scale)
+    # Long inputs use demuxed packet timestamps, avoiding an entire extra
+    # software decode before GPU inference. B-frame packets are sorted by PTS.
+    if duration>30:
+        r=subprocess.run(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
+            '-select_streams','v:0','-read_intervals','%+#'+str(MAX_FRAMES+1),
+            '-show_entries','packet=pts_time','-of','json',str(path)],
+            capture_output=True,text=True,timeout=180,check=True)
+        packets=json.loads(r.stdout).get('packets',[])
+        times=sorted(float(packet['pts_time']) for packet in packets)
+        declared=int(v.get('nb_frames') or 0) if str(v.get('nb_frames','')).isdigit() else 0
+        if declared and declared!=len(times):raise ValueError('Unsupported packet/frame mapping')
+    else:
+        r=subprocess.run(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
+            '-select_streams','v:0','-read_intervals','%+#'+str(MAX_FRAMES+1),
+            '-show_entries','frame=best_effort_timestamp_time','-of','json',str(path)],
+            capture_output=True,text=True,timeout=90,check=True)
+        frames=json.loads(r.stdout).get('frames',[])
+        times=[float(frame['best_effort_timestamp_time']) for frame in frames]
+    if not 2<=len(times)<=MAX_FRAMES or len(times)/float(fps)>MAX_DURATION+.1:
+        raise ValueError('Input must contain2-18000 frames and be at most5minutes')
     if any(not math.isfinite(t) for t in times):
         raise ValueError('Invalid video timestamps')
     if any(abs((b-a)-float(1/fps)) > max(.002, float(1/fps)*.05) for a,b in zip(times,times[1:])):
         raise ValueError('Variable-frame-rate input is unsupported; export constant frame rate')
     return {'input_width': width, 'input_height': height, 'width': ow, 'height': oh,
-            'fps_fraction': str(fps), 'fps': float(fps), 'frames': len(frames),
-            'duration_seconds': float(len(frames)/fps),
+            'fps_fraction': str(fps), 'fps': float(fps), 'frames': len(times),
+            'duration_seconds': float(len(times)/fps),
             'model_width': mw, 'model_height': mh, 'rotation': rotation,
             'has_audio': any(s.get('codec_type') == 'audio' for s in p['streams'])}
