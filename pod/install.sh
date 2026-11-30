@@ -62,6 +62,7 @@ FLASH_EMBED_REQUIREMENTS_TXT
 cat > "$FLASHVSR_POD_DIR/engine.py" <<'FLASH_EMBED_ENGINE_PY'
 """Official FlashVSR+ Turbo pipeline. GPU imports stay in the isolated child."""
 import argparse
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -74,7 +75,7 @@ UPSTREAM_REVISION = 'b515ffc6dba57fdc9ad84c66cadd87d05f27590a'
 
 def ffmpeg(args):
     subprocess.run(['/usr/bin/ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-                    *args], check=True, timeout=300)
+                    *args], check=True, timeout=max(300,int(os.environ.get("FLASHVSR_TIMEOUT_SECONDS","300"))))
 
 
 def geometry_filter(meta):
@@ -140,6 +141,15 @@ def environment():
                 upstream_revision=UPSTREAM_REVISION)
 
 
+def configure_memory(config,meta):
+    if meta['model_width']*meta['model_height']>2048*2048:
+        # Official inference controls: equivalent FFN token chunks and serial
+        # TinyDecoder reduce workspace; do not approximate/skip model steps.
+        config.stream_ffn_chunk_tokens=32768
+        config.decoder.tiny_decoder_parallel_mode='serial'
+    return config
+
+
 def infer(folder, settings, env):
     import torch
     from inference import InferenceRequest, build_inference_pipeline
@@ -154,6 +164,7 @@ def infer(folder, settings, env):
     config = stream_config_for_mode('turbo', seed=settings['seed'], decode_every=4,
         temporal_compression=settings['temporal_compression'],
         attn_kernel='triton_block_sparse', cache_offload_mode='auto')
+    config=configure_memory(config,meta)
     pipeline = build_inference_pipeline(config, model_paths_for_mode(ROOT, 'turbo'))
     torch.cuda.synchronize()
     loading = time.monotonic()-load_started
@@ -173,7 +184,9 @@ def infer(folder, settings, env):
         width=meta['width'], height=meta['height'], model_width=meta['model_width'],
         model_height=meta['model_height'], frames=meta['frames'], fps=meta['fps'],
         duration_seconds=meta['duration_seconds'], audio=audio,
-        scale=settings['scale'], seed=settings['seed'], temporal_compression=settings['temporal_compression'],
+        scale=settings['scale'], seed=settings['seed'],
+        stream_ffn_chunk_tokens=config.stream_ffn_chunk_tokens,
+        decoder_mode=config.decoder.tiny_decoder_parallel_mode, temporal_compression=settings['temporal_compression'],
         preparation_seconds=round(preparation, 2), model_load_seconds=round(loading, 2),
         inference_and_encode_seconds=round(elapsed, 2),
         processing_seconds=round(time.monotonic()-started, 2))
@@ -217,7 +230,8 @@ import math
 from pathlib import Path
 import subprocess
 
-MAX_FRAMES = 1800
+MAX_DURATION = 300
+MAX_FRAMES = 18000
 
 
 def probe(path):
@@ -228,10 +242,19 @@ def probe(path):
 
 
 def scaled_dimensions(width,height,scale):
-    if type(scale) not in (int,float) or not math.isfinite(scale) or scale not in (1.5,2,4):
-        raise ValueError('scale must be 1.5, 2 or 4')
+    if type(scale) not in (int,float) or not math.isfinite(scale) or scale not in (1.5,2,3,4):
+        raise ValueError('scale must be 1.5, 2, 3 or 4')
     # yuv420p requires even dimensions. Keep fractional-scale rounding within1px.
     return max(2,2*round(width*scale/2)),max(2,2*round(height*scale/2))
+
+
+def output_geometry(width,height,scale):
+    ow,oh=scaled_dimensions(width,height,scale)
+    if max(ow,oh)>3840 or ow*oh>3840*2160:
+        raise ValueError('Output exceeds4K area or3840px per edge; choose a lower scale')
+    # Internal padding is model workspace, not the exported frame size.
+    # UHD2160px needs2176px internally and is cropped back after inference.
+    return ow,oh,((ow+127)//128)*128,((oh+127)//128)*128
 
 
 def metadata(path, scale):
@@ -255,31 +278,38 @@ def metadata(path, scale):
         fps = Fraction(v.get('avg_frame_rate', '0/1'))
     except (ValueError, ZeroDivisionError):
         raise ValueError('Invalid video frame rate')
-    if not math.isfinite(duration) or not 0 < duration <= 30.1 or not 1 <= fps <= 60:
-        raise ValueError('Input must be at most 30 seconds and 1-60 fps')
-    if min(width, height) < 64 or max(width, height) > 1920 or width * height > 1920 * 1080:
-        raise ValueError('Input dimensions must be 64-1920px, with area <= 1920x1080')
-    ow, oh = scaled_dimensions(width,height,scale)
-    if ow % 2 or oh % 2:
-        raise ValueError('Output dimensions must be even')
-    mw, mh = ((ow+127)//128)*128, ((oh+127)//128)*128
-    if max(mw, mh) > 2048 or mw*mh > 2048*2048:
-        raise ValueError('Initial version limits model output to 2048px per side; use 1.5x/2x or a smaller source')
-    # Inspect timestamps: reject VFR rather than silently changing its timing.
-    r = subprocess.run(['/usr/bin/ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe',
-        '-select_streams', 'v:0', '-read_intervals', '%+#2000', '-show_entries', 'frame=best_effort_timestamp_time',
-        '-of', 'json', str(path)], capture_output=True, text=True, timeout=45, check=True)
-    frames = json.loads(r.stdout).get('frames', [])
-    if not 2 <= len(frames) <= MAX_FRAMES:
-        raise ValueError('Input must contain 2-1800 video frames')
-    times = [float(f['best_effort_timestamp_time']) for f in frames]
+    if not math.isfinite(duration) or not 0 < duration <= MAX_DURATION+.1 or not 1 <= fps <= 60:
+        raise ValueError('Input must be at most 300 seconds and 1-60 fps')
+    if min(width, height) < 64 or max(width, height) > 3840 or width * height > 3840 * 2160:
+        raise ValueError('Input dimensions must be 64-3840px, with area <= 3840x2160')
+    ow,oh,mw,mh=output_geometry(width,height,scale)
+    # Long inputs use demuxed packet timestamps, avoiding an entire extra
+    # software decode before GPU inference. B-frame packets are sorted by PTS.
+    if duration>30:
+        r=subprocess.run(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
+            '-select_streams','v:0','-read_intervals','%+#'+str(MAX_FRAMES+1),
+            '-show_entries','packet=pts_time','-of','json',str(path)],
+            capture_output=True,text=True,timeout=180,check=True)
+        packets=json.loads(r.stdout).get('packets',[])
+        times=sorted(float(packet['pts_time']) for packet in packets)
+        declared=int(v.get('nb_frames') or 0) if str(v.get('nb_frames','')).isdigit() else 0
+        if declared and declared!=len(times):raise ValueError('Unsupported packet/frame mapping')
+    else:
+        r=subprocess.run(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
+            '-select_streams','v:0','-read_intervals','%+#'+str(MAX_FRAMES+1),
+            '-show_entries','frame=best_effort_timestamp_time','-of','json',str(path)],
+            capture_output=True,text=True,timeout=90,check=True)
+        frames=json.loads(r.stdout).get('frames',[])
+        times=[float(frame['best_effort_timestamp_time']) for frame in frames]
+    if not 2<=len(times)<=MAX_FRAMES or len(times)/float(fps)>MAX_DURATION+.1:
+        raise ValueError('Input must contain2-18000 frames and be at most5minutes')
     if any(not math.isfinite(t) for t in times):
         raise ValueError('Invalid video timestamps')
     if any(abs((b-a)-float(1/fps)) > max(.002, float(1/fps)*.05) for a,b in zip(times,times[1:])):
         raise ValueError('Variable-frame-rate input is unsupported; export constant frame rate')
     return {'input_width': width, 'input_height': height, 'width': ow, 'height': oh,
-            'fps_fraction': str(fps), 'fps': float(fps), 'frames': len(frames),
-            'duration_seconds': float(len(frames)/fps),
+            'fps_fraction': str(fps), 'fps': float(fps), 'frames': len(times),
+            'duration_seconds': float(len(times)/fps),
             'model_width': mw, 'model_height': mh, 'rotation': rotation,
             'has_audio': any(s.get('codec_type') == 'audio' for s in p['streams'])}
 
@@ -325,7 +355,7 @@ import comfy.model_management as mm
 from comfy_api.latest import ComfyExtension,io,ui,InputImpl,Types
 
 RUNTIME=Path(os.environ.get('FLASHVSR_POD_DIR','/opt/flashvsr-pod'))
-SCALES={'1.5倍':1.5,'2倍':2,'4倍（公式推奨）':4}
+SCALES={'1.5倍':1.5,'2倍':2,'3倍':3,'4倍（公式推奨）':4}
 MOTION={'標準（速度優先）':4,'大きな動き向け':2,'動き重視（処理時間増加）':1}
 
 
@@ -339,11 +369,12 @@ def stop_child(child):
         child.wait()
 
 
-def run_engine(directory):
+def run_engine(directory,timeout_minutes=120):
+    if type(timeout_minutes) is not int or not 1<=timeout_minutes<=720:raise ValueError('timeout_minutes must be1-720')
     env=os.environ.copy()
     env.pop('PYTHONPATH',None)
     env.update(VIRTUAL_ENV=str(RUNTIME/'venv'),PATH=str(RUNTIME/'venv/bin')+':'+env.get('PATH',''),
-               IMAGEIO_FFMPEG_EXE='/usr/bin/ffmpeg',CC='/usr/bin/gcc',CXX='/usr/bin/g++',PYTHONUNBUFFERED='1')
+               FLASHVSR_TIMEOUT_SECONDS=str(timeout_minutes*60),IMAGEIO_FFMPEG_EXE='/usr/bin/ffmpeg',CC='/usr/bin/gcc',CXX='/usr/bin/g++',PYTHONUNBUFFERED='1')
     log=directory/'engine.log'
     command=[str(RUNTIME/'venv/bin/python'),str(RUNTIME/'engine.py'),'--directory',str(directory)]
     with log.open('wb') as f:
@@ -352,7 +383,8 @@ def run_engine(directory):
         try:
             while child.poll() is None:
                 mm.throw_exception_if_processing_interrupted()
-                if time.monotonic()-started>1800:raise TimeoutError('FlashVSR exceeded30minutes')
+                if time.monotonic()-started>timeout_minutes*60:raise TimeoutError('FlashVSR exceeded'+str(timeout_minutes)+'minutes')
+                if shutil.disk_usage(directory).free<2*1024**3:raise RuntimeError('Temporary disk space fell below2GiB; FlashVSR stopped to protect the Pod')
                 time.sleep(.5)
         except BaseException:
             stop_child(child);raise
@@ -372,7 +404,9 @@ def copy_source(video,directory):
         if not path.is_file():raise ValueError('Input video was not found')
         if path.stat().st_size>512*1024**2:raise ValueError('Initial input limit is512MiB')
         try:os.link(path,target)
-        except OSError:shutil.copyfile(path,target)
+        except OSError:
+            if shutil.disk_usage(directory).free<path.stat().st_size+2*1024**3:raise RuntimeError('Insufficient temporary disk space for input copy')
+            shutil.copyfile(path,target)
     else:
         video.save_to(str(target),format=Types.VideoContainer('mp4'),codec=Types.VideoCodec('auto'))
         if target.stat().st_size>512*1024**2:raise ValueError('Initial input limit is512MiB')
@@ -386,13 +420,15 @@ class FlashVSRPod(io.ComfyNode):
           inputs=[io.Video.Input('video'),
                   io.Combo.Input('scale',options=list(SCALES),default='2倍'),
                   io.Combo.Input('motion',options=list(MOTION),default='標準（速度優先）'),
-                  io.Int.Input('seed',default=1,min=0,max=2147483647,control_after_generate=True)],
+                  io.Int.Input('seed',default=1,min=0,max=2147483647,control_after_generate=True),
+                  io.Int.Input('timeout_minutes',default=120,min=1,max=720,step=10,optional=True,tooltip='処理タイムアウト（分）。入力動画の長さ上限とは別です。')],
           outputs=[io.Video.Output()])
 
     @classmethod
-    def execute(cls,video,scale,motion,seed):
+    def execute(cls,video,scale,motion,seed,timeout_minutes=120):
         if scale not in SCALES or motion not in MOTION or type(seed) is not int or not 0<=seed<=2147483647:
             raise ValueError('Invalid FlashVSR settings')
+        if type(timeout_minutes) is not int or not 1<=timeout_minutes<=720:raise ValueError('timeout_minutes must be1-720')
         if not (RUNTIME/'venv/bin/python').is_file():raise RuntimeError('Run the FlashVSR Pod installer first')
         jobs=RUNTIME/'jobs';jobs.mkdir(parents=True,exist_ok=True)
         # The queue owns one execution at a time; free cached GPU models before
@@ -402,11 +438,12 @@ class FlashVSRPod(io.ComfyNode):
             settings={'scale':SCALES[scale],'temporal_compression':MOTION[motion],'seed':seed}
             (directory/'settings.json').write_text(json.dumps(settings))
             mm.unload_all_models();mm.soft_empty_cache()
-            result=run_engine(directory)
+            result=run_engine(directory,timeout_minutes)
             if result.get('inference_verified') is not True:raise RuntimeError('Inference was not verified')
             name='flashvsr_'+uuid.uuid4().hex[:16]+'.mp4'
             output=Path(folder_paths.get_output_directory())/'FlashVSR-Pod';output.mkdir(parents=True,exist_ok=True)
             artifact=output/name
+            if output.stat().st_dev!=(directory/'output.mp4').stat().st_dev and shutil.disk_usage(output).free<(directory/'output.mp4').stat().st_size+2*1024**3:raise RuntimeError('Insufficient output disk space to save MP4')
             shutil.move(str(directory/'output.mp4'),artifact)
             (output/(name+'.json')).write_text(json.dumps(result,ensure_ascii=False,indent=2))
             print('[FlashVSR-Pod] '+json.dumps(result,ensure_ascii=False),flush=True)
@@ -429,14 +466,16 @@ def build():
     note='''## FlashVSR+ Turbo：アップスケール専用
 
 1. Load Videoで動画をアップロード。
-2. 倍率を1.5倍・2倍・4倍から選択。
+2. 倍率を1.5倍・2倍・3倍・4倍から選択。
 3. Queueを実行すると、拡大後のMP4を保存・プレビューします。
 
 初期値：2倍・標準（速度優先）・シード1。
 公式モデル推奨は4倍です。1.5倍・2倍は実用サイズで比較する選択肢です。
 
-30秒まで・固定fps1〜60・SDR動画。出力各辺2048pxまで。
-例：1280×720は1.5倍で1920×1080。800×800は2倍で1600×1600。
+入力動画は5分まで・固定fps1〜60・SDR動画。出力は4K相当まで。
+長辺3840px以下・総画素数3840×2160以下で、縦長にも対応します。
+例：1280×720は3倍で3840×2160。1920×1080は2倍で3840×2160。
+2560×1440は1.5倍で3840×2160。
 小数倍率の出力は、保存形式に合わせて2px刻みに丸めます。
 入力512MiBまで。アプリ版の64MiB転送制限はありません。
 縦横比・フレーム数・fpsを保ち、音声をAACで引き継ぎます。
@@ -445,6 +484,11 @@ def build():
 ComfyUIのoutput/FlashVSR-PodにMP4と処理情報JSONを保存します。
 時間・解像度によりGPUメモリ不足や時間切れになる場合があります。
 初回はモデル読込とTritonのコンパイルで時間が増えます。
+
+timeout_minutesは処理タイムアウト（初期120分、最大720分）です。
+入力動画の長さとは別です。4K・長尺で時間と一時ディスク使用量は増えます。
+一時ディスク空きが2GiB未満になったら処理を停止します。
+4K時には公式の省メモリ設定を使いますが、GPUメモリ不足がなくなる保証ではありません。
 '''
     nodes=[
       {'id':1,'type':'LoadVideo','title':'元動画を読み込む','pos':[0,0],'size':[420,360],
@@ -455,7 +499,7 @@ ComfyUIのoutput/FlashVSR-PodにMP4と処理情報JSONを保存します。
        'flags':{},'order':1,'mode':0,'inputs':[{'name':'video','type':'VIDEO','link':1}],
        'outputs':[{'name':'VIDEO','type':'VIDEO','links':[],'slot_index':0}],
        'properties':{'Node name for S&R':'FlashVSRPodTurbo'},
-       'widgets_values':['2倍','標準（速度優先）',1,'fixed']},
+       'widgets_values':['2倍','標準（速度優先）',1,'fixed',120]},
       {'id':3,'type':'MarkdownNote','title':'使い方','pos':[0,420],'size':[460,670],
        'flags':{},'order':2,'mode':0,'inputs':[],'outputs':[],'properties':{},'widgets_values':[note]}]
     return {'last_node_id':3,'last_link_id':1,'nodes':nodes,'links':[[1,1,0,2,0,'VIDEO']],
