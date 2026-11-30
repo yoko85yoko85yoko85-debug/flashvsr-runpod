@@ -1,5 +1,6 @@
 """Official FlashVSR+ Turbo pipeline. GPU imports stay in the isolated child."""
 import argparse
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -12,7 +13,7 @@ UPSTREAM_REVISION = 'b515ffc6dba57fdc9ad84c66cadd87d05f27590a'
 
 def ffmpeg(args):
     subprocess.run(['/usr/bin/ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-                    *args], check=True, timeout=300)
+                    *args], check=True, timeout=max(300,int(os.environ.get("FLASHVSR_TIMEOUT_SECONDS","300"))))
 
 
 def geometry_filter(meta):
@@ -78,6 +79,15 @@ def environment():
                 upstream_revision=UPSTREAM_REVISION)
 
 
+def configure_memory(config,meta):
+    if meta['model_width']*meta['model_height']>2048*2048:
+        # Official inference controls: equivalent FFN token chunks and serial
+        # TinyDecoder reduce workspace; do not approximate/skip model steps.
+        config.stream_ffn_chunk_tokens=32768
+        config.decoder.tiny_decoder_parallel_mode='serial'
+    return config
+
+
 def infer(folder, settings, env):
     import torch
     from inference import InferenceRequest, build_inference_pipeline
@@ -92,6 +102,7 @@ def infer(folder, settings, env):
     config = stream_config_for_mode('turbo', seed=settings['seed'], decode_every=4,
         temporal_compression=settings['temporal_compression'],
         attn_kernel='triton_block_sparse', cache_offload_mode='auto')
+    config=configure_memory(config,meta)
     pipeline = build_inference_pipeline(config, model_paths_for_mode(ROOT, 'turbo'))
     torch.cuda.synchronize()
     loading = time.monotonic()-load_started
@@ -111,7 +122,9 @@ def infer(folder, settings, env):
         width=meta['width'], height=meta['height'], model_width=meta['model_width'],
         model_height=meta['model_height'], frames=meta['frames'], fps=meta['fps'],
         duration_seconds=meta['duration_seconds'], audio=audio,
-        scale=settings['scale'], seed=settings['seed'], temporal_compression=settings['temporal_compression'],
+        scale=settings['scale'], seed=settings['seed'],
+        stream_ffn_chunk_tokens=config.stream_ffn_chunk_tokens,
+        decoder_mode=config.decoder.tiny_decoder_parallel_mode, temporal_compression=settings['temporal_compression'],
         preparation_seconds=round(preparation, 2), model_load_seconds=round(loading, 2),
         inference_and_encode_seconds=round(elapsed, 2),
         processing_seconds=round(time.monotonic()-started, 2))
