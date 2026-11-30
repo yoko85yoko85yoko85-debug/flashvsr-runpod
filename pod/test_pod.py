@@ -85,7 +85,44 @@ class Tests(unittest.TestCase):
             meta=media.metadata(source,1.5)
             self.assertEqual((meta['width'],meta['height']),(1920,1080))
             self.assertEqual((meta['model_width'],meta['model_height']),(1920,1152))
-            with self.assertRaises(ValueError):media.metadata(source,2)
+            self.assertEqual(media.metadata(source,3)['width'],3840)
+            with self.assertRaises(ValueError):media.metadata(source,4)
+
+    def test_4k_geometry_and_large_workspace(self):
+        for w,h,scale,expected in [(1280,720,3,(3840,2160,3840,2176)),
+          (1920,1080,2,(3840,2160,3840,2176)),(2560,1440,1.5,(3840,2160,3840,2176)),
+          (1080,1920,2,(2160,3840,2176,3840))]:
+            self.assertEqual(media.output_geometry(w,h,scale),expected)
+        for w,h,scale in [(1920,1080,3),(1536,1536,2)]:
+            with self.assertRaises(ValueError):media.output_geometry(w,h,scale)
+        config=types.SimpleNamespace(stream_ffn_chunk_tokens=None,decoder=types.SimpleNamespace(tiny_decoder_parallel_mode='auto'))
+        engine.configure_memory(config,{'model_width':3840,'model_height':2176})
+        self.assertEqual(config.stream_ffn_chunk_tokens,32768)
+        self.assertEqual(config.decoder.tiny_decoder_parallel_mode,'serial')
+        self.assertEqual(self.adapter()[0].SCALES['3倍'],3)
+
+    def test_five_minute_packet_timeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/'five-minutes.mp4'
+            subprocess.run(['/usr/bin/ffmpeg','-v','error','-y','-f','lavfi','-i','testsrc2=size=64x64:rate=60',
+                '-t','300','-c:v','libx264','-preset','ultrafast',str(source)],check=True)
+            meta=media.metadata(source,1.5)
+            self.assertEqual(meta['frames'],18000)
+            self.assertEqual(meta['duration_seconds'],300)
+            with patch.object(media,'probe',return_value={'streams':[{'codec_type':'video','width':64,'height':64,'duration':'301','avg_frame_rate':'60/1'}]}):
+                with self.assertRaisesRegex(ValueError,'300 seconds'):media.metadata(source,1.5)
+
+    def test_configurable_timeout_and_disk_guard(self):
+        m,mm=self.adapter();child=MagicMock();child.poll.return_value=None
+        with tempfile.TemporaryDirectory() as tmp,patch.object(m.subprocess,'Popen',return_value=child) as popen,patch.object(m,'stop_child') as stop,patch.object(m.time,'monotonic',side_effect=[0,7201]):
+            with self.assertRaisesRegex(TimeoutError,'120minutes'):m.run_engine(Path(tmp))
+            stop.assert_called_once_with(child)
+            self.assertEqual(popen.call_args.kwargs['env']['FLASHVSR_TIMEOUT_SECONDS'],'7200')
+        with tempfile.TemporaryDirectory() as tmp,patch.object(m.subprocess,'Popen',return_value=child),patch.object(m,'stop_child') as stop,patch.object(m.shutil,'disk_usage',return_value=types.SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(RuntimeError,'2GiB'):m.run_engine(Path(tmp))
+            stop.assert_called_once_with(child)
+        for bad in (0,721,True):
+            with self.assertRaises(ValueError):m.run_engine(Path('/unused'),bad)
 
     def test_local_model_path_and_versions(self):
         self.assertEqual(engine.ROOT,Path(__file__).parent/'FlashVSR_Plus')
